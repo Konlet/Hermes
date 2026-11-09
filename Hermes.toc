@@ -1,0 +1,11 @@
+## Interface: 16001, 16002, 16003, 16100, 16101, 16200
+## Title: Hermes
+## Notes: Navigation compass. Map and minimap icons, aligned to your character's facing.
+## Author: Hermes
+## Version: 0.1.0
+## SavedVariables: HermesDB
+## AllowLoadGameType: forever
+
+Hermes.lua
+Sources.lua
+Compass.lua
