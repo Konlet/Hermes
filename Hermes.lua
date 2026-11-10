@@ -306,12 +306,37 @@ function Hermes.UnitPosition(hbd, unit)
     return posX, posY, instanceID
 end
 
--- The quest picked in the tracker. 0 means nothing is selected.
+local function PositiveQuest(questId)
+    if type(questId) == "number" and questId > 0 then
+        return questId
+    end
+end
+
+-- Forever reports the quest picked in the tracker. Classic has no super
+-- tracking, so the Questie focus comes next, then the quest log selection.
 function Hermes.SelectedQuest()
     if C_SuperTrack and C_SuperTrack.GetSuperTrackedQuestID then
-        local questId = C_SuperTrack.GetSuperTrackedQuestID()
-        if type(questId) == "number" and questId > 0 then
+        return PositiveQuest(C_SuperTrack.GetSuperTrackedQuestID())
+    end
+    if Questie and Questie.db and Questie.db.char then
+        local questId = PositiveQuest(Questie.db.char.TrackerFocus)
+        if questId then
             return questId
+        end
+    end
+    if C_QuestLog and C_QuestLog.GetSelectedQuest then
+        local questId = PositiveQuest(C_QuestLog.GetSelectedQuest())
+        if questId then
+            return questId
+        end
+    end
+    if GetQuestLogSelection and GetQuestLogTitle then
+        local index = GetQuestLogSelection()
+        if type(index) == "number" and index > 0 then
+            local _, _, _, isHeader, _, _, _, questId = GetQuestLogTitle(index)
+            if not isHeader then
+                return PositiveQuest(questId)
+            end
         end
     end
 end
