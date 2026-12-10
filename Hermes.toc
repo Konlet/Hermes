@@ -2,7 +2,7 @@
 ## Title: Hermes
 ## Notes: Navigation compass. Map and minimap icons, aligned to your character's facing.
 ## Author: Hermes
-## Version: 0.1.0
+## Version: 1.0.0
 ## IconTexture: Interface\AddOns\Hermes\HermesIcon
 ## SavedVariables: HermesDB
 ## OptionalDeps: Waynotes
