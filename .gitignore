@@ -1,0 +1,9 @@
+# Docs / listing copy
+*.md
+
+# Local build script
+build.ps1
+
+# Distributions
+dist/
+*.zip

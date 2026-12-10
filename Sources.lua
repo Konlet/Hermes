@@ -150,7 +150,8 @@ local function TexKey(icon)
 end
 
 local function GroupInfo(frame, kind)
-    local grouped = kind == "questKill" or kind == "questObject" or kind == "questItem" or kind == "questEvent" or kind == "complete"
+    local grouped = kind == "questKill" or kind == "questObject" or kind == "questItem"
+        or kind == "questEvent" or kind == "complete" or kind == "available"
     if not grouped or type(frame) ~= "table" or type(frame.data) ~= "table" then
         return nil
     end
@@ -163,11 +164,15 @@ local function GroupInfo(frame, kind)
     if type(questId) ~= "number" then return nil end
     local objective = data.ObjectiveData
     local objectiveName
+    local itemId
     if type(objective) == "table" then
         if type(objective.Description) == "string" and objective.Description ~= "" then
             objectiveName = objective.Description
         elseif type(objective.text) == "string" and objective.text ~= "" then
             objectiveName = objective.text
+        end
+        if objective.Type == "item" and type(objective.Id) == "number" then
+            itemId = objective.Id
         end
     end
     local questName
@@ -176,8 +181,8 @@ local function GroupInfo(frame, kind)
         if questName == "" then questName = nil end
     end
     local key
-    if kind == "complete" then
-        key = "complete:" .. questId
+    if kind == "complete" or kind == "available" then
+        key = kind .. ":" .. questId
     else
         local index = data.ObjectiveIndex
         if type(index) ~= "number" and type(objective) == "table" then
@@ -185,10 +190,10 @@ local function GroupInfo(frame, kind)
         end
         key = kind .. ":" .. questId .. ":" .. tostring(index or 0)
     end
-    return key, objectiveName, questName, questId
+    return key, objectiveName, questName, questId, itemId
 end
 
-local function Add(out, seen, space, x, y, instanceID, icon, overlay, name, scale, kind, groupKey, objectiveName, questName, questId)
+local function Add(out, seen, space, x, y, instanceID, icon, overlay, name, scale, kind, groupKey, objectiveName, questName, questId, itemId)
     if x == nil or y == nil or not icon then return end
     local spaceName = space and tostring(space) or "raw"
     local key = spaceName .. ":" .. math.floor(x / 8 + 0.5) .. ":" .. math.floor(y / 8 + 0.5) .. ":" .. TexKey(icon)
@@ -209,6 +214,9 @@ local function Add(out, seen, space, x, y, instanceID, icon, overlay, name, scal
         if not existing.questId and questId then
             existing.questId = questId
         end
+        if not existing.itemId and itemId then
+            existing.itemId = itemId
+        end
         return
     end
     local marker = {
@@ -224,6 +232,7 @@ local function Add(out, seen, space, x, y, instanceID, icon, overlay, name, scal
         groupKey = groupKey,
         questName = questName,
         questId = questId,
+        itemId = itemId,
         id = string.format("%s:%d:%d:%s", spaceName, math.floor(x + 0.5), math.floor(y + 0.5), TexKey(icon)),
     }
     seen[key] = marker
@@ -243,24 +252,31 @@ local function ScanPins(pinTable, hbd, playerInstance, out, seen)
             if Hermes.TrackKind(kind) then
                 local icon, overlay = Capture(frame)
                 if icon then
-                    local groupKey, objectiveName, questName, questId = GroupInfo(frame, kind)
-                    Add(out, seen, hbd, data.x, data.y, data.instanceID, icon, overlay, PinName(frame), nil, kind, groupKey, objectiveName, questName, questId)
+                    local groupKey, objectiveName, questName, questId, itemId = GroupInfo(frame, kind)
+                    Add(out, seen, hbd, data.x, data.y, data.instanceID, icon, overlay, PinName(frame), nil, kind, groupKey, objectiveName, questName, questId, itemId)
                 end
             end
         end
     end
 end
 
+local function ScanPinLibrary(pins, hbd, out, seen)
+    if type(pins) ~= "table" or not hbd then return end
+    local _, _, playerInstance = Hermes.PlayerPosition(hbd)
+    ScanPins(pins.minimapPins, hbd, playerInstance, out, seen)
+    ScanPins(pins.worldmapPins, hbd, playerInstance, out, seen)
+end
+
 local function CollectAddonPins(out, seen)
+    -- Questie 12.8+ no longer registers HereBeDragons with LibStub.
+    if Hermes.QuestieHBDPins and Hermes.QuestieHBD then
+        ScanPinLibrary(Hermes.QuestieHBDPins(), Hermes.QuestieHBD(), out, seen)
+    end
     if not LibStub or not LibStub.IterateLibraries then return end
     for major, lib in LibStub:IterateLibraries() do
         if type(major) == "string" and strfind(major, "HereBeDragons", 1, true) and strfind(major, "-Pins-", 1, true) and type(lib) == "table" then
             local hbd = LibStub(major:gsub("%-Pins", ""), true)
-            if hbd then
-                local _, _, playerInstance = Hermes.PlayerPosition(hbd)
-                ScanPins(lib.minimapPins, hbd, playerInstance, out, seen)
-                ScanPins(lib.worldmapPins, hbd, playerInstance, out, seen)
-            end
+            ScanPinLibrary(lib, hbd, out, seen)
         end
     end
 end
@@ -307,13 +323,13 @@ local function NativeIcon(atlas, texture, red, green, blue)
     }
 end
 
-local function AddMapPoint(out, seen, hbd, uiMapID, mapX, mapY, icon, name, scale, kind)
+local function AddMapPoint(out, seen, hbd, uiMapID, mapX, mapY, icon, name, scale, kind, questId)
     if not Hermes.TrackKind(kind) then return end
     local x, y, instanceID, space = MapToWorld(hbd, uiMapID, mapX, mapY)
     if x == nil or y == nil then return end
     local _, _, playerInstance = Hermes.PlayerPosition(space)
     if not SameInstance(instanceID, playerInstance) then return end
-    Add(out, seen, space, x, y, instanceID, icon, nil, name, scale, kind)
+    Add(out, seen, space, x, y, instanceID, icon, nil, name, scale, kind, nil, nil, nil, questId)
 end
 
 local function PlayerMap()
@@ -403,7 +419,7 @@ local function CollectQuests(out, seen, hbd, mapID)
                 x, y = VecXY(quest.position)
             end
             if x ~= nil and y ~= nil then
-                AddMapPoint(out, seen, hbd, mapID, x, y, icon, QuestTitle(quest.questID), nil, "quest")
+                AddMapPoint(out, seen, hbd, mapID, x, y, icon, QuestTitle(quest.questID), nil, "quest", quest.questID)
             end
         end
     end
@@ -488,6 +504,70 @@ local function CollectGroup(out, seen, hbd)
     end)
 end
 
+-- Waynotes world yards match its PlayerWorldPoint space. Hermes reads that
+-- origin each update so bearings stay aligned with the tracker arrows.
+local function CollectWaynotes(out, seen)
+    if not Hermes.TrackKind("waynotes") then return end
+    local api = rawget(_G, "Waynotes")
+    if type(api) ~= "table" or type(api.GetDisplayedStepPins) ~= "function" then return end
+    local ok, result = pcall(api.GetDisplayedStepPins)
+    if not ok or type(result) ~= "table" then return end
+    local pins = result.pins or result
+    local origin = result.origin
+    if type(pins) ~= "table" or #pins == 0 then return end
+    if type(origin) ~= "table" or type(origin.x) ~= "number" or type(origin.y) ~= "number" then
+        if type(api.PlayerWorldPoint) == "function" then
+            local px, py, pinstance = api.PlayerWorldPoint()
+            if type(px) == "number" and type(py) == "number" then
+                origin = { x = px, y = py, instance = pinstance }
+            end
+        end
+    end
+    local originInstance = origin and origin.instance
+    for index = 1, #pins do
+        local pin = pins[index]
+        if type(pin) == "table" and type(pin.x) == "number" and type(pin.y) == "number" then
+            local instanceID = pin.instance
+            if type(instanceID) ~= "number" then
+                instanceID = originInstance
+            end
+            -- Keep pins even when instance ids disagree (Forever HBD vs UnitPosition).
+            local icon = {
+                atlas = string.format("HermesWaynotes:%s:%s", tostring(pin.number or index), tostring(pin.pinIndex or 1)),
+                texture = "Interface\\Buttons\\WHITE8X8",
+                r = pin.r or 0.85,
+                g = pin.g or 0.65,
+                b = pin.b or 0.2,
+                a = 1,
+            }
+            local name = pin.name
+            if type(pin.note) == "string" and pin.note ~= "" then
+                name = (name and (name .. " · ") or "") .. pin.note
+            end
+            local marker = Add(out, seen, "waynotes", pin.x, pin.y, instanceID, icon, nil, name, nil, "waynotes", nil, nil, pin.questName, pin.questId)
+            if not marker then
+                local spaceName = "waynotes"
+                local key = spaceName .. ":" .. math.floor(pin.x / 8 + 0.5) .. ":" .. math.floor(pin.y / 8 + 0.5) .. ":" .. TexKey(icon)
+                marker = seen[key]
+            end
+            if marker then
+                marker.badge = {
+                    text = pin.text or tostring(pin.number or index),
+                    r = icon.r,
+                    g = icon.g,
+                    b = icon.b,
+                    round = pin.round and true or false,
+                }
+                marker.kind = "waynotes"
+                marker.space = "waynotes"
+                marker.waynotesOrigin = origin
+                marker.instanceID = instanceID
+                marker.id = string.format("waynotes:%s:%d:%d:%d", tostring(pin.number or index), pin.pinIndex or 1, math.floor(pin.x + 0.5), math.floor(pin.y + 0.5))
+            end
+        end
+    end
+end
+
 function Hermes.Sources.Collect()
     local out = {}
     local seen = {}
@@ -501,5 +581,6 @@ function Hermes.Sources.Collect()
     Guard("Waypoint", function() CollectWaypoint(out, seen, hbd) end)
     Guard("Quests", function() CollectQuests(out, seen, hbd, mapID) end)
     Guard("Group", function() CollectGroup(out, seen, hbd) end)
+    Guard("Waynotes", function() CollectWaynotes(out, seen) end)
     return out
 end
