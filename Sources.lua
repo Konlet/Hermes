@@ -12,6 +12,16 @@ local function Guard(name, callback)
     end
 end
 
+local function TimedGuard(name, callback)
+    if Hermes.PerfActive and Hermes.PerfAdd and debugprofilestop then
+        local start = debugprofilestop()
+        Guard(name, callback)
+        Hermes.PerfAdd("collect:" .. name, debugprofilestop() - start)
+        return
+    end
+    Guard(name, callback)
+end
+
 local function AddonLoaded(name)
     if C_AddOns and C_AddOns.IsAddOnLoaded then
         return C_AddOns.IsAddOnLoaded(name)
@@ -52,8 +62,19 @@ local function Snapshot(texture)
     }
 end
 
+-- Weak caches so TTL refreshes do not re-Snapshot every Questie pin texture.
+local captureCache = setmetatable({}, { __mode = "k" })
+local kindCache = setmetatable({}, { __mode = "k" })
+
 local function Capture(frame)
     if type(frame) ~= "table" then return nil end
+    local cached = captureCache[frame]
+    if cached ~= nil then
+        if cached == false then
+            return nil
+        end
+        return cached.icon, cached.overlay
+    end
     local icon
     if frame.texture and frame.texture.GetTexture then
         icon = Snapshot(frame.texture)
@@ -71,11 +92,15 @@ local function Capture(frame)
             end
         end
     end
-    if not icon then return nil end
+    if not icon then
+        captureCache[frame] = false
+        return nil
+    end
     local overlay
     if frame.overlayTexture and frame.overlayTexture.IsShown and frame.overlayTexture:IsShown() then
         overlay = Snapshot(frame.overlayTexture)
     end
+    captureCache[frame] = { icon = icon, overlay = overlay }
     return icon, overlay
 end
 
@@ -90,36 +115,49 @@ end
 -- icons are recognized from the frame or the texture path.
 local function ClassifyFrame(frame)
     if type(frame) ~= "table" then return "other" end
-    if frame.nodeType then return "node" end
-    if type(frame.uid) == "table" then return "waypoint" end
-    local data = frame.data
-    if type(data) == "table" and type(data.Type) == "string" then
-        local iconType = data.Type
-        if iconType == "available" then return "available" end
-        if iconType == "complete" then return "complete" end
-        if iconType == "manual" then return "townsfolk" end
-        if iconType == "monster" then return "questKill" end
-        if iconType == "object" then return "questObject" end
-        if iconType == "item" then return "questItem" end
-        if iconType == "event" then return "questEvent" end
+    local cached = kindCache[frame]
+    if cached then
+        return cached
     end
-    local path = TexturePath(frame.texture)
-    if path == "" then
-        path = TexturePath(frame.icon)
+    local kind = "other"
+    if frame.nodeType then
+        kind = "node"
+    elseif type(frame.uid) == "table" then
+        kind = "waypoint"
+    else
+        local data = frame.data
+        if type(data) == "table" and type(data.Type) == "string" then
+            local iconType = data.Type
+            if iconType == "available" then kind = "available"
+            elseif iconType == "complete" then kind = "complete"
+            elseif iconType == "manual" then kind = "townsfolk"
+            elseif iconType == "monster" then kind = "questKill"
+            elseif iconType == "object" then kind = "questObject"
+            elseif iconType == "item" then kind = "questItem"
+            elseif iconType == "event" then kind = "questEvent"
+            end
+        else
+            local path = TexturePath(frame.texture)
+            if path == "" then
+                path = TexturePath(frame.icon)
+            end
+            if path:find("tomtom", 1, true) then kind = "waypoint"
+            elseif path:find("rxpguides", 1, true) or path:find("restedxp", 1, true) then kind = "guide"
+            elseif path:find("gathermate", 1, true) then kind = "node"
+            elseif path:find("questie", 1, true) then
+                if path:find("complete", 1, true) then kind = "complete"
+                elseif path:find("available", 1, true) or path:find("repeatable", 1, true) then kind = "available"
+                elseif path:find("slay", 1, true) then kind = "questKill"
+                elseif path:find("loot", 1, true) then kind = "questItem"
+                elseif path:find("event", 1, true) then kind = "questEvent"
+                elseif path:find("object", 1, true) then kind = "questObject"
+                else kind = "questObject"
+                end
+            end
+        end
     end
-    if path:find("tomtom", 1, true) then return "waypoint" end
-    if path:find("rxpguides", 1, true) or path:find("restedxp", 1, true) then return "guide" end
-    if path:find("gathermate", 1, true) then return "node" end
-    if path:find("questie", 1, true) then
-        if path:find("complete", 1, true) then return "complete" end
-        if path:find("available", 1, true) or path:find("repeatable", 1, true) then return "available" end
-        if path:find("slay", 1, true) then return "questKill" end
-        if path:find("loot", 1, true) then return "questItem" end
-        if path:find("event", 1, true) then return "questEvent" end
-        if path:find("object", 1, true) then return "questObject" end
-        return "questObject"
-    end
-    return "other"
+    kindCache[frame] = kind
+    return kind
 end
 
 local function PinName(frame)
@@ -263,22 +301,67 @@ end
 local function ScanPinLibrary(pins, hbd, out, seen)
     if type(pins) ~= "table" or not hbd then return end
     local _, _, playerInstance = Hermes.PlayerPosition(hbd)
+    -- Minimap pins are enough for the compass. Worldmap pins mostly duplicate
+    -- the same Questie icons and roughly doubled Capture() cost.
     ScanPins(pins.minimapPins, hbd, playerInstance, out, seen)
-    ScanPins(pins.worldmapPins, hbd, playerInstance, out, seen)
+end
+
+-- Questie pin Capture() dominates Collect. Reuse the last scan for a few
+-- seconds; quest pins do not need sub-second refresh for a compass.
+local addonPinCache = {
+    at = 0,
+    markers = nil,
+}
+local ADDON_PIN_TTL = 8.0
+
+local function AppendCached(out, seen, markers)
+    if type(markers) ~= "table" then return end
+    for index = 1, #markers do
+        local marker = markers[index]
+        local key = marker.id
+        if key and not seen[key] then
+            seen[key] = marker
+            out[#out + 1] = marker
+        end
+    end
 end
 
 local function CollectAddonPins(out, seen)
+    local now = GetTime and GetTime() or 0
+    if type(addonPinCache.markers) == "table" and (now - (addonPinCache.at or 0)) < ADDON_PIN_TTL then
+        AppendCached(out, seen, addonPinCache.markers)
+        return
+    end
+
+    local batch = {}
+    local batchSeen = {}
+    -- The same pin table can appear as Questie's module and as a LibStub
+    -- HereBeDragons-Pins library. Capture() is expensive; only scan once.
+    local scanned = {}
+    local function scanOnce(pins, hbd)
+        if type(pins) ~= "table" or not hbd or scanned[pins] then
+            return
+        end
+        scanned[pins] = true
+        ScanPinLibrary(pins, hbd, batch, batchSeen)
+    end
+
     -- Questie 12.8+ no longer registers HereBeDragons with LibStub.
     if Hermes.QuestieHBDPins and Hermes.QuestieHBD then
-        ScanPinLibrary(Hermes.QuestieHBDPins(), Hermes.QuestieHBD(), out, seen)
+        scanOnce(Hermes.QuestieHBDPins(), Hermes.QuestieHBD())
     end
-    if not LibStub or not LibStub.IterateLibraries then return end
-    for major, lib in LibStub:IterateLibraries() do
-        if type(major) == "string" and strfind(major, "HereBeDragons", 1, true) and strfind(major, "-Pins-", 1, true) and type(lib) == "table" then
-            local hbd = LibStub(major:gsub("%-Pins", ""), true)
-            ScanPinLibrary(lib, hbd, out, seen)
+    if LibStub and LibStub.IterateLibraries then
+        for major, lib in LibStub:IterateLibraries() do
+            if type(major) == "string" and strfind(major, "HereBeDragons", 1, true) and strfind(major, "-Pins-", 1, true) and type(lib) == "table" then
+                local hbd = LibStub(major:gsub("%-Pins", ""), true)
+                scanOnce(lib, hbd)
+            end
         end
     end
+
+    addonPinCache.markers = batch
+    addonPinCache.at = now
+    AppendCached(out, seen, batch)
 end
 
 -- Map percent to world yards. Uses the same HereBeDragons object the player
@@ -504,34 +587,25 @@ local function CollectGroup(out, seen, hbd)
     end)
 end
 
--- Waynotes world yards match its PlayerWorldPoint space. Hermes reads that
--- origin each update so bearings stay aligned with the tracker arrows.
-local function CollectWaynotes(out, seen)
-    if not Hermes.TrackKind("waynotes") then return end
-    local api = rawget(_G, "Waynotes")
-    if type(api) ~= "table" or type(api.GetDisplayedStepPins) ~= "function" then return end
-    local ok, result = pcall(api.GetDisplayedStepPins)
-    if not ok or type(result) ~= "table" then return end
-    local pins = result.pins or result
-    local origin = result.origin
-    if type(pins) ~= "table" or #pins == 0 then return end
-    if type(origin) ~= "table" or type(origin.x) ~= "number" or type(origin.y) ~= "number" then
-        if type(api.PlayerWorldPoint) == "function" then
-            local px, py, pinstance = api.PlayerWorldPoint()
-            if type(px) == "number" and type(py) == "number" then
-                origin = { x = px, y = py, instance = pinstance }
-            end
-        end
-    end
+-- Waynotes world yards match UnitPosition space on Forever. Hermes only reads
+-- the snapshot Waynotes refreshes after tracker updates; never triggers a rebuild.
+local waynotesPinCache = {
+    generation = nil,
+    markers = nil,
+}
+local waynotesWarned
+
+local function BuildWaynotesMarkers(pins, origin)
+    local markers = {}
     local originInstance = origin and origin.instance
     for index = 1, #pins do
         local pin = pins[index]
-        if type(pin) == "table" and type(pin.x) == "number" and type(pin.y) == "number" then
+        if type(pin) == "table" and type(pin.x) == "number" and type(pin.y) == "number"
+            and not pin.skipCompass and not pin.followTracked then
             local instanceID = pin.instance
             if type(instanceID) ~= "number" then
                 instanceID = originInstance
             end
-            -- Keep pins even when instance ids disagree (Forever HBD vs UnitPosition).
             local icon = {
                 atlas = string.format("HermesWaynotes:%s:%s", tostring(pin.number or index), tostring(pin.pinIndex or 1)),
                 texture = "Interface\\Buttons\\WHITE8X8",
@@ -544,28 +618,87 @@ local function CollectWaynotes(out, seen)
             if type(pin.note) == "string" and pin.note ~= "" then
                 name = (name and (name .. " · ") or "") .. pin.note
             end
-            local marker = Add(out, seen, "waynotes", pin.x, pin.y, instanceID, icon, nil, name, nil, "waynotes", nil, nil, pin.questName, pin.questId)
-            if not marker then
-                local spaceName = "waynotes"
-                local key = spaceName .. ":" .. math.floor(pin.x / 8 + 0.5) .. ":" .. math.floor(pin.y / 8 + 0.5) .. ":" .. TexKey(icon)
-                marker = seen[key]
-            end
-            if marker then
-                marker.badge = {
+            markers[#markers + 1] = {
+                x = pin.x,
+                y = pin.y,
+                instanceID = instanceID,
+                space = "waynotes",
+                icon = icon,
+                name = name,
+                kind = "waynotes",
+                questName = pin.questName,
+                questId = pin.questId,
+                waynotesOrigin = origin,
+                badge = {
                     text = pin.text or tostring(pin.number or index),
                     r = icon.r,
                     g = icon.g,
                     b = icon.b,
                     round = pin.round and true or false,
-                }
-                marker.kind = "waynotes"
-                marker.space = "waynotes"
-                marker.waynotesOrigin = origin
-                marker.instanceID = instanceID
-                marker.id = string.format("waynotes:%s:%d:%d:%d", tostring(pin.number or index), pin.pinIndex or 1, math.floor(pin.x + 0.5), math.floor(pin.y + 0.5))
-            end
+                },
+                id = string.format("waynotes:%s:%d:%d:%d", tostring(pin.number or index), pin.pinIndex or 1, math.floor(pin.x + 0.5), math.floor(pin.y + 0.5)),
+            }
         end
     end
+    return markers
+end
+
+local function CollectWaynotes(out, seen)
+    if not Hermes.TrackKind("waynotes") then return end
+    local api = rawget(_G, "Waynotes")
+    if type(api) ~= "table" or type(api.GetDisplayedStepPins) ~= "function" then return end
+
+    -- Refuse the expensive Guides.lua fallback (GuideObjectives + PinToPlayerWorld).
+    if api.GetDisplayedStepPins == api.GetDisplayedStepPinsFromGuide or api.CompassPinsLive ~= true then
+        if not waynotesWarned then
+            waynotesWarned = true
+            Hermes.Print("Waynotes live compass pins unavailable; step badges paused until Waynotes reloads.")
+        end
+        return
+    end
+
+    local ok, fresh = pcall(api.GetDisplayedStepPins)
+    if not ok or type(fresh) ~= "table" then
+        waynotesPinCache.generation = nil
+        waynotesPinCache.markers = {}
+        return
+    end
+
+    local generation = fresh.generation
+    local pins = fresh.pins or fresh
+    local origin = fresh.origin
+    if generation ~= nil and generation == waynotesPinCache.generation and type(waynotesPinCache.markers) == "table" then
+        if type(origin) == "table" then
+            for index = 1, #waynotesPinCache.markers do
+                waynotesPinCache.markers[index].waynotesOrigin = origin
+            end
+        end
+    else
+        if type(pins) ~= "table" or type(origin) ~= "table"
+            or type(origin.x) ~= "number" or type(origin.y) ~= "number" then
+            waynotesPinCache.generation = generation
+            waynotesPinCache.markers = {}
+            return
+        end
+        waynotesPinCache.generation = generation
+        waynotesPinCache.markers = BuildWaynotesMarkers(pins, origin)
+    end
+
+    local markers = waynotesPinCache.markers
+    if type(markers) ~= "table" or #markers == 0 then return end
+    for index = 1, #markers do
+        local marker = markers[index]
+        local key = "waynotes:" .. marker.id
+        if not seen[key] then
+            seen[key] = marker
+            out[#out + 1] = marker
+        end
+    end
+end
+
+function Hermes.Sources.InvalidateCaches()
+    addonPinCache.at = 0
+    addonPinCache.markers = nil
 end
 
 function Hermes.Sources.Collect()
@@ -573,14 +706,17 @@ function Hermes.Sources.Collect()
     local seen = {}
     local hbd = Hermes.PreferredHBD()
     local mapID = PlayerMap()
-    Guard("Map pins", function() CollectAddonPins(out, seen) end)
-    Guard("GatherMate", function() CollectGatherMate(out, seen) end)
-    Guard("Area POIs", function() CollectAreaPOI(out, seen, hbd, mapID) end)
-    Guard("Vignettes", function() CollectVignettes(out, seen, hbd, mapID) end)
-    Guard("Corpse", function() CollectCorpse(out, seen, hbd, mapID) end)
-    Guard("Waypoint", function() CollectWaypoint(out, seen, hbd) end)
-    Guard("Quests", function() CollectQuests(out, seen, hbd, mapID) end)
-    Guard("Group", function() CollectGroup(out, seen, hbd) end)
-    Guard("Waynotes", function() CollectWaynotes(out, seen) end)
+    TimedGuard("Map pins", function() CollectAddonPins(out, seen) end)
+    TimedGuard("GatherMate", function() CollectGatherMate(out, seen) end)
+    TimedGuard("Area POIs", function() CollectAreaPOI(out, seen, hbd, mapID) end)
+    TimedGuard("Vignettes", function() CollectVignettes(out, seen, hbd, mapID) end)
+    TimedGuard("Corpse", function() CollectCorpse(out, seen, hbd, mapID) end)
+    TimedGuard("Waypoint", function() CollectWaypoint(out, seen, hbd) end)
+    TimedGuard("Quests", function() CollectQuests(out, seen, hbd, mapID) end)
+    TimedGuard("Group", function() CollectGroup(out, seen, hbd) end)
+    TimedGuard("Waynotes", function() CollectWaynotes(out, seen) end)
+    if Hermes.PerfActive then
+        Hermes.perfLastMarkerCount = #out
+    end
     return out
 end

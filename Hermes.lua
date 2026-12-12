@@ -3,6 +3,65 @@ Hermes = Hermes or {}
 _G.Hermes = Hermes
 Hermes.Settings = {}
 
+-- Single work queue drained by the compass OnUpdate. Names coalesce, so a
+-- burst of events cannot stack the same job. A heavy job runs by itself.
+local loopQueue = {}
+local loopHead = 1
+local loopTail = 0
+local loopPending = {}
+
+function Hermes.Enqueue(name, run, heavy)
+    if type(name) ~= "string" or type(run) ~= "function" or loopPending[name] then
+        return
+    end
+    loopPending[name] = true
+    loopTail = loopTail + 1
+    loopQueue[loopTail] = {
+        name = name,
+        run = run,
+        heavy = heavy and true or false,
+    }
+end
+
+local function CompactLoop()
+    if loopHead > loopTail then
+        loopQueue = {}
+        loopHead = 1
+        loopTail = 0
+        return
+    end
+    if loopHead <= 48 then
+        return
+    end
+    local fresh = {}
+    local count = 0
+    for index = loopHead, loopTail do
+        count = count + 1
+        fresh[count] = loopQueue[index]
+    end
+    loopQueue = fresh
+    loopHead = 1
+    loopTail = count
+end
+
+function Hermes.Pump(budgetMs)
+    local start = debugprofilestop and debugprofilestop() or nil
+    while loopHead <= loopTail do
+        local job = loopQueue[loopHead]
+        loopQueue[loopHead] = nil
+        loopHead = loopHead + 1
+        loopPending[job.name] = nil
+        job.run()
+        if job.heavy then
+            break
+        end
+        if start and budgetMs and (debugprofilestop() - start) >= budgetMs then
+            break
+        end
+    end
+    CompactLoop()
+end
+
 function Hermes.AddonVersion()
     local getter = C_AddOns and C_AddOns.GetAddOnMetadata or GetAddOnMetadata
     if getter then
@@ -216,7 +275,7 @@ local function ApplyCompassState()
         Hermes.Compass.ApplyShown()
     end
     if Hermes.Compass.RequestRefresh then
-        Hermes.Compass.RequestRefresh()
+        Hermes.Compass.RequestRefresh("hard")
     end
 end
 
@@ -801,13 +860,142 @@ function Hermes.SetFilter(kind, enabled, quiet)
     end
     Hermes.db.filters[kind] = enabled and true or false
     if Hermes.Compass and Hermes.Compass.RequestRefresh then
-        Hermes.Compass.RequestRefresh()
+        Hermes.Compass.RequestRefresh("hard")
     end
     if not quiet then
         local label = Hermes.FilterLabel(kind) or kind
         Hermes.Print(label .. (Hermes.db.filters[kind] and " shown." or " hidden."))
     end
     RefreshWidgets()
+end
+
+-- /hermes perf [seconds] [spikeMs]
+-- Times Collect (per source) and every-frame Update while you walk around.
+local PERF_SPIKE_MS = 8
+
+function Hermes.PerfAdd(key, ms)
+    local perf = Hermes.perf
+    if not perf or type(key) ~= "string" or type(ms) ~= "number" then
+        return
+    end
+    perf[key] = (perf[key] or 0) + ms
+    Hermes.perfCalls[key] = (Hermes.perfCalls[key] or 0) + 1
+    local maxes = Hermes.perfMax
+    if maxes and (not maxes[key] or ms > maxes[key]) then
+        maxes[key] = ms
+    end
+    local thresh = Hermes.perfSpikeMs or PERF_SPIKE_MS
+    if ms >= thresh then
+        Hermes.perfSpikes[key] = (Hermes.perfSpikes[key] or 0) + 1
+        local log = Hermes.perfSpikeLog
+        if type(log) == "table" and #log < 40 then
+            log[#log + 1] = { key = key, ms = ms, t = GetTime() - (Hermes.perfStarted or GetTime()) }
+        end
+        Hermes.Print(string.format("spike %s %.1f ms", key, ms))
+    end
+end
+
+local function FinishPerf()
+    local perf = Hermes.perf
+    if not perf then
+        return
+    end
+    local span = math.max(0.001, GetTime() - (Hermes.perfStarted or 0))
+    local maxes = Hermes.perfMax or {}
+    local spikes = Hermes.perfSpikes or {}
+    local calls = Hermes.perfCalls or {}
+    local log = Hermes.perfSpikeLog or {}
+    Hermes.PerfActive = false
+    Hermes.perf = nil
+    Hermes.perfMax = nil
+    Hermes.perfSpikes = nil
+    Hermes.perfSpikeLog = nil
+    Hermes.perfCalls = nil
+
+    local keys, total = {}, 0
+    for key, ms in pairs(perf) do
+        keys[#keys + 1] = key
+        total = total + ms
+    end
+    table.sort(keys, function(a, b)
+        local ma, mb = maxes[a] or 0, maxes[b] or 0
+        if ma ~= mb then
+            return ma > mb
+        end
+        return perf[a] > perf[b]
+    end)
+
+    -- update:frame is wall time for OnUpdate. collect:* nests inside
+    -- update:collect, which nests inside update:frame, so do not sum all keys.
+    local frameTotal = perf["update:frame"] or total
+    Hermes.Print(string.format(
+        "Perf %.1fs | markers=%s candidates=%s visible=%s | OnUpdate %.0f ms (%.1f ms/s)",
+        span,
+        tostring(Hermes.perfLastMarkerCount or "?"),
+        tostring(Hermes.perfLastCandidates or "?"),
+        tostring(Hermes.perfLastVisible or "?"),
+        frameTotal,
+        frameTotal / span
+    ))
+    local limit = math.min(14, #keys)
+    for index = 1, limit do
+        local key = keys[index]
+        local ms = perf[key]
+        local n = calls[key] or 0
+        Hermes.Print(string.format(
+            "  %s  sum=%.0f max=%.1f avg=%.2f n=%d spikes=%d",
+            key,
+            ms,
+            maxes[key] or 0,
+            n > 0 and (ms / n) or 0,
+            n,
+            spikes[key] or 0
+        ))
+    end
+    if #log > 0 then
+        Hermes.Print("First spikes:")
+        for index = 1, math.min(8, #log) do
+            local entry = log[index]
+            Hermes.Print(string.format("  t+%.1fs %s %.1f ms", entry.t, entry.key, entry.ms))
+        end
+    end
+end
+
+function Hermes.StartPerf(seconds, spikeMs)
+    if type(debugprofilestop) ~= "function" then
+        Hermes.Print("Profiling is not available on this client.")
+        return
+    end
+    seconds = tonumber(seconds) or 10
+    spikeMs = tonumber(spikeMs) or PERF_SPIKE_MS
+    Hermes.perf = {}
+    Hermes.perfCalls = {}
+    Hermes.perfMax = {}
+    Hermes.perfSpikes = {}
+    Hermes.perfSpikeLog = {}
+    Hermes.perfSpikeMs = spikeMs
+    Hermes.perfStarted = GetTime()
+    Hermes.PerfActive = true
+    Hermes.perfLastMarkerCount = nil
+    Hermes.perfLastCandidates = nil
+    Hermes.perfLastVisible = nil
+    if Hermes.Compass and Hermes.Compass.RequestRefresh then
+        Hermes.Compass.RequestRefresh("soon")
+    end
+    Hermes.Print(string.format(
+        "Profiling %ds (spike >= %.1f ms). Keep the compass open and walk a bit.",
+        seconds,
+        spikeMs
+    ))
+    if Hermes.perfTicker then
+        Hermes.perfTicker:Cancel()
+        Hermes.perfTicker = nil
+    end
+    if C_Timer and C_Timer.NewTimer then
+        Hermes.perfTicker = C_Timer.NewTimer(seconds, FinishPerf)
+    elseif C_Timer and C_Timer.After then
+        C_Timer.After(seconds, FinishPerf)
+    end
 end
 
 local function SlashCommand(message)
@@ -895,8 +1083,11 @@ local function SlashCommand(message)
         else
             Hermes.Print("Usage: /hermes track <type> [on|off]")
         end
+    elseif command == "perf" then
+        local seconds, spikeMs = strmatch(strtrim(rest or ""), "^(%S*)%s*(%S*)$")
+        Hermes.StartPerf(seconds, spikeMs)
     else
-        Hermes.Print("Commands: toggle, lock, reset, distance <yards|0>, opacity <10-100>, cluster <yards|on|off>, fov <degrees>, width <pixels>, theme <name>, profile save|load|delete <name>, track <type>.")
+        Hermes.Print("Commands: toggle, lock, reset, distance <yards|0>, opacity <10-100>, cluster <yards|on|off>, fov <degrees>, width <pixels>, theme <name>, profile save|load|delete <name>, track <type>, perf [seconds].")
     end
 end
 
@@ -1518,7 +1709,7 @@ function Hermes.Settings.Build(panel)
         if widgets.silent then return end
         Hermes.db.waynotesSteps = self:GetChecked() and true or false
         if Hermes.Compass and Hermes.Compass.RequestRefresh then
-            Hermes.Compass.RequestRefresh()
+            Hermes.Compass.RequestRefresh("hard")
         end
         Hermes.Print(Hermes.db.waynotesSteps and "Waynotes steps shown." or "Waynotes steps hidden.")
     end)
@@ -1683,7 +1874,16 @@ function Hermes.Start()
             return
         end
         if Hermes.Compass and Hermes.Compass.RequestRefresh then
-            Hermes.Compass.RequestRefresh()
+            -- Quest log, vignette, and area-POI events fire constantly. The
+            -- collect interval picks those up. Only a real context change
+            -- jumps the queue, and only a new area drops the pin cache.
+            if event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+                Hermes.Compass.RequestRefresh("hard")
+            elseif event == "USER_WAYPOINT_UPDATED" or event == "GROUP_ROSTER_UPDATE"
+                or event == "SUPER_TRACKING_CHANGED" or event == "PLAYER_DEAD"
+                or event == "PLAYER_UNGHOST" then
+                Hermes.Compass.RequestRefresh("soon")
+            end
         end
     end)
 end

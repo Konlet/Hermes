@@ -15,8 +15,21 @@ local CARDINALS = {
 }
 
 local markers = {}
-local refreshDue = true
-local sinceRefresh = 0
+local collectSoon = true
+local sinceCollect = 0
+local sinceCandidates = 0
+local sinceLive = 0
+local sinceDraw = 0
+local markersDirty = true
+local positionsDirty = true
+local movedSinceBearings = true
+local glowHold = false
+local lastFacing
+local facingAtBearings
+local lastMoveX, lastMoveY
+local lastVisibleKey
+local lastVisibleCount = 0
+local watchRange, watchCluster, watchClusterRange, watchMax, watchFov, watchWidth, watchIcon
 local active = {}
 local spare = {}
 local hovered
@@ -300,7 +313,12 @@ local function ShowTooltip(frame)
     else
         GameTooltip:SetText(distText, 0.9, 0.9, 0.9)
     end
-    local kindLabel = frame.marker and Hermes.FilterLabel(frame.marker.kind)
+    local kindLabel
+    if frame.marker and frame.marker.badge and frame.marker.badge.followTracked then
+        kindLabel = "Tracked quest"
+    else
+        kindLabel = frame.marker and Hermes.FilterLabel(frame.marker.kind)
+    end
     if kindLabel then
         GameTooltip:AddLine(kindLabel, 0.55, 0.55, 0.55)
     end
@@ -432,6 +450,19 @@ local function ApplyBadge(frame, badge, size)
         end
         return false
     end
+    frame.overlay:Hide()
+    -- Waynotes "Follow tracked quest" uses a diamond instead of a step number.
+    if badge.followTracked then
+        if frame.badgeBg then frame.badgeBg:Hide() end
+        if frame.badgeEdge then frame.badgeEdge:Hide() end
+        if frame.badgeText then frame.badgeText:Hide() end
+        local path = badge.texture or "Interface\\AddOns\\Waynotes\\Media\\bi--suit-diamond-fill.png"
+        frame.texture:SetTexture(path)
+        frame.texture:SetTexCoord(0, 1, 0, 1)
+        frame.texture:SetVertexColor(badge.r or 1, badge.g or 0.82, badge.b or 0, 1)
+        frame.texture:Show()
+        return frame.texture:GetTexture() ~= nil
+    end
     Solid(frame.badgeBg, badge.r or 0.85, badge.g or 0.65, badge.b or 0.2, 1)
     frame.badgeBg:Show()
     if frame.badgeEdge then
@@ -439,7 +470,6 @@ local function ApplyBadge(frame, badge, size)
         frame.badgeEdge:Show()
     end
     frame.texture:Hide()
-    frame.overlay:Hide()
     local text = badge.text or ""
     local fontSize = size >= 20 and 12 or 10
     if #text >= 3 then
@@ -486,16 +516,26 @@ local function ScreenX(angle, facing, half, halfWidth)
     return (offset / half) * halfWidth
 end
 
-local function PlaceBearings(facing, half, halfWidth)
+local function PlaceBearings(facing, half, halfWidth, fade)
     local labels = Hermes.Compass.labels
     local ticks = Hermes.Compass.ticks
     local clip = Hermes.Compass.clip
     if not facing then
         for index = 1, #labels do
-            labels[index]:Hide()
+            local text = labels[index]
+            if text.shown then
+                text:Hide()
+                text.shown = false
+                text.lastX = nil
+            end
         end
         for index = 1, #ticks do
-            ticks[index]:Hide()
+            local tick = ticks[index]
+            if tick.shown then
+                tick:Hide()
+                tick.shown = false
+                tick.lastX = nil
+            end
         end
         return
     end
@@ -503,38 +543,67 @@ local function PlaceBearings(facing, half, halfWidth)
         local text = labels[index]
         local x = ScreenX(text.angle, facing, half, halfWidth)
         if x then
-            text:ClearAllPoints()
-            text:SetPoint("BOTTOM", clip, "CENTER", x, 16)
-            text:Show()
-        else
+            if not text.shown or not text.lastX or math.abs(text.lastX - x) >= 0.5 then
+                text:ClearAllPoints()
+                text:SetPoint("BOTTOM", clip, "CENTER", x, 16)
+                text.lastX = x
+                if not text.shown then
+                    text:Show()
+                    text.shown = true
+                end
+            end
+            local edge = EdgeAlpha(x, halfWidth, fade)
+            if not text.lastEdge or math.abs(text.lastEdge - edge) >= 0.03 then
+                text.lastEdge = edge
+                text:SetAlpha(edge)
+            end
+        elseif text.shown then
             text:Hide()
+            text.shown = false
+            text.lastX = nil
         end
     end
     for index = 1, #ticks do
         local tick = ticks[index]
         local x = ScreenX(tick.angle, facing, half, halfWidth)
         if x then
-            tick:SetSize(tick.major and 2 or 1, tick.major and 10 or 5)
-            tick:ClearAllPoints()
-            tick:SetPoint("CENTER", clip, "CENTER", x, 0)
-            tick:Show()
-        else
+            if not tick.shown or not tick.lastX or math.abs(tick.lastX - x) >= 0.5 then
+                if not tick.sized then
+                    tick:SetSize(tick.major and 2 or 1, tick.major and 10 or 5)
+                    tick.sized = true
+                end
+                tick:ClearAllPoints()
+                tick:SetPoint("CENTER", clip, "CENTER", x, 0)
+                tick.lastX = x
+                if not tick.shown then
+                    tick:Show()
+                    tick.shown = true
+                end
+            end
+        elseif tick.shown then
             tick:Hide()
+            tick.shown = false
+            tick.lastX = nil
         end
     end
 end
 
-local function ApplyGlow(frame, selected, size, icon)
+local function ApplyGlow(frame, selected, size, icon, edge)
     local outline = frame.outline
     if not outline then return end
     if not selected or not icon then
+        frame.glowOn = false
         for index = 1, #outline do
             outline[index]:Hide()
         end
         return
     end
+    frame.glowOn = true
     local spread = math.max(1.5, size * 0.09)
-    local pulse = 0.72 + 0.28 * math.sin(GetTime() * 2.6)
+    -- Frame alpha already follows the edge fade. Square it again on ADD strokes so
+    -- the glow drops out faster than the icon and does not wash over it.
+    local edgeFade = edge or 1
+    local pulse = (0.72 + 0.28 * math.sin(GetTime() * 2.6)) * edgeFade * edgeFade
     for index = 1, #outline do
         local stroke = outline[index]
         local step = OUTLINE[index]
@@ -582,20 +651,28 @@ local function Present(visible, half, halfWidth, fade)
             frame:SetSize(drawnSize, drawnSize)
             frame:ClearAllPoints()
             frame:SetPoint("CENTER", clip, "CENTER", x, 0)
-            frame:SetFrameLevel(base + (count - index) + (selected and 20 or 0) + (marker.kind == "waynotes" and 10 or 0))
-            frame:SetAlpha(EdgeAlpha(x, halfWidth, fade))
+            frame.lastX = x
+            local layer = (count - index)
+                + (selected and 20 or 0)
+                + (marker.kind == "waynotes" and 10 or 0)
+                + (marker.kind == "corpse" and 100 or 0)
+            frame:SetFrameLevel(base + layer)
+            local edge = EdgeAlpha(x, halfWidth, fade)
+            frame.lastEdge = edge
+            frame:SetAlpha(edge)
             if marker.badge then
                 ApplyGlow(frame, false)
             else
-                ApplyGlow(frame, selected, drawnSize, marker.icon)
+                ApplyGlow(frame, selected, drawnSize, marker.icon, edge)
             end
             frame.marker = marker
             frame.markerId = id
             frame.groupCount = entry.groupCount
+            frame.lastYards = math.floor((entry.distance or 0) + 0.5)
             if entry.groupCount and entry.groupCount > 1 then
                 frame.distText = string.format("%d locations, nearest %d yd", entry.groupCount, math.floor((entry.nearest or entry.distance) + 0.5))
             else
-                frame.distText = string.format("%d yd", math.floor(entry.distance + 0.5))
+                frame.distText = string.format("%d yd", frame.lastYards)
             end
             frame:Show()
             if hovered == frame and frame.lastTip ~= frame.distText then
@@ -693,8 +770,18 @@ function Hermes.Compass.Layout()
     end
 end
 
-function Hermes.Compass.RequestRefresh()
-    refreshDue = true
+-- "hard" drops the pin cache and collects on the next pump turn.
+-- "soon" collects on the next turn but keeps cached pins.
+-- Anything else waits for the collect interval. Event spam must not force a scan.
+function Hermes.Compass.RequestRefresh(mode)
+    if mode == "hard" then
+        collectSoon = true
+        if Hermes.Sources and Hermes.Sources.InvalidateCaches then
+            Hermes.Sources.InvalidateCaches()
+        end
+    elseif mode == "soon" then
+        collectSoon = true
+    end
 end
 
 function Hermes.Compass.ApplyShown()
@@ -702,7 +789,7 @@ function Hermes.Compass.ApplyShown()
     if not frame then return end
     if Hermes.db.shown then
         frame:Show()
-        refreshDue = true
+        collectSoon = true
     else
         frame:Hide()
     end
@@ -710,27 +797,28 @@ end
 
 local function PositionFor(cache, space, marker)
     if space == "waynotes" or (marker and marker.kind == "waynotes") then
+        -- Waynotes pins share UnitPosition yards. Sample that live so walking
+        -- updates bearings; stamped collect origin is fallback only. Never call
+        -- Waynotes PlayerWorldPoint / Forever HBD here (that was the hitch).
         local cached = cache.waynotes
         if cached == nil then
-            local api = rawget(_G, "Waynotes")
-            local x, y, instanceID
-            if type(api) == "table" and type(api.PlayerWorldPoint) == "function" then
-                x, y, instanceID = api.PlayerWorldPoint()
-            elseif marker and marker.waynotesOrigin then
-                x = marker.waynotesOrigin.x
-                y = marker.waynotesOrigin.y
-                instanceID = marker.waynotesOrigin.instance
-            end
-            if x ~= nil and y ~= nil then
-                cached = { x = x, y = y, instanceID = instanceID }
+            local posY, posX, _, instanceID = UnitPosition("player")
+            if type(posX) == "number" and type(posY) == "number" then
+                cached = { x = posX, y = posY, instanceID = instanceID }
             else
-                cached = false
+                local origin = marker and marker.waynotesOrigin
+                if origin and type(origin.x) == "number" and type(origin.y) == "number" then
+                    cached = { x = origin.x, y = origin.y, instanceID = origin.instance }
+                else
+                    cached = false
+                end
             end
             cache.waynotes = cached
         end
         if cached then
             return cached
         end
+        return
     end
     local key = space or false
     local cached = cache[key]
@@ -862,6 +950,9 @@ local function Cluster(candidates, cache, facing, half)
                 distance = distance or iconEntry.distance,
                 nearest = nearest,
                 groupCount = count,
+                bearing = bearing,
+                targetX = sumX / count,
+                targetY = sumY / count,
             }
         end
     end
@@ -871,51 +962,49 @@ local function Cluster(candidates, cache, facing, half)
 end
 
 local function RefreshGroupMarkers(list)
+    local moved = false
     for index = 1, #list do
         local marker = list[index]
         if marker.unit then
             local x, y, instanceID = Hermes.UnitPosition(marker.space, marker.unit)
             if x ~= nil and y ~= nil then
+                local dx = (marker.x or x) - x
+                local dy = (marker.y or y) - y
+                if marker.x == nil or (dx * dx + dy * dy) > 1 then
+                    moved = true
+                end
                 marker.x = x
                 marker.y = y
                 marker.instanceID = instanceID
             end
         end
     end
+    return moved
 end
 
-function Hermes.Compass.Update(elapsed)
-    local frame = Hermes.Compass.frame
-    local db = Hermes.db
-    if not frame or not db or not frame:IsShown() then return end
+-- Collect and the full candidate/cluster pass are heavy, so they are queued
+-- and never stacked on the same pump turn. Live bearings run only after the
+-- player actually moves. Drawing is skipped while facing and position hold still.
+local COLLECT_INTERVAL = 1.25
+local CANDIDATE_INTERVAL = 0.25
+local LIVE_INTERVAL = 0.1
+local DRAW_INTERVAL = 0.034
+local GLOW_INTERVAL = 0.12
+local FACE_EPS = math.rad(0.4)
+local SPIN_EPS = math.rad(20)
+local MOVE_YARDS = 1
+local bearingEntries = {}
+local playerKnown = false
+local lastCandidateCount = 0
 
-    sinceRefresh = sinceRefresh + (elapsed or 0)
-    if refreshDue or sinceRefresh >= 0.5 then
-        refreshDue = false
-        sinceRefresh = 0
-        if Hermes.Sources and Hermes.Sources.Collect then
-            markers = Hermes.Sources.Collect()
-        end
-    end
-
-    local facing = GetPlayerFacing()
-    local half = math.rad((db.fov or 140) * 0.5)
-    local width = db.width or 640
-    local halfWidth = width * 0.5
-    local fade = LineFade(width)
-    if not facing or half <= 0 then
-        ReleaseActive()
-        PlaceBearings(nil)
-        return
-    end
-    PlaceBearings(facing, half, halfWidth)
-    RefreshGroupMarkers(markers)
-
+local function RebuildBearings(facing, half)
     local cache = {}
     local candidates = {}
-    local range = db.range or 0
+    local range = Hermes.db.range or 0
     local selectedQuest = Hermes.SelectedQuest and Hermes.SelectedQuest()
-    local playerKnown = false
+    playerKnown = false
+    RefreshGroupMarkers(markers)
+
     for index = 1, #markers do
         local marker = markers[index]
         local position = PositionFor(cache, marker.space, marker)
@@ -927,42 +1016,191 @@ function Hermes.Compass.Update(elapsed)
                 or marker.instanceID == position.instanceID
             if sameInstance then
                 local bearing, distance = Hermes.Bearing(position.x, position.y, marker.x, marker.y)
-                -- Active turn-ins and Waynotes steps stay on the bar past max
-                -- distance so guide destinations remain faceable.
+                -- Corpse, Waynotes steps, and the active turn-in stay on the
+                -- bar past max distance so you can still face them.
                 local inRange = range <= 0 or distance <= range
+                    or marker.kind == "corpse"
                     or marker.kind == "waynotes"
                     or (marker.kind == "complete" and selectedQuest and marker.questId == selectedQuest)
                 if bearing and Hermes.TrackKind(marker.kind) and inRange then
-                    -- Close enough that facing noise would jitter the icon; pin it to center.
-                    local offset = distance <= 5 and 0 or Hermes.Wrap(facing - bearing)
                     candidates[#candidates + 1] = {
                         marker = marker,
-                        offset = offset,
+                        offset = distance <= 5 and 0 or Hermes.Wrap(facing - bearing),
                         distance = distance,
+                        bearing = bearing,
                     }
                 end
             end
         end
     end
+
     if not playerKnown then
-        ReleaseActive()
-        return
+        bearingEntries = {}
+        lastCandidateCount = 0
+        return cache, candidates
     end
 
     local clustered = Cluster(candidates, cache, facing, half)
-    local visible = {}
+    local entries = {}
     for index = 1, #clustered do
         local entry = clustered[index]
-        local id = entry.markerId or entry.marker.id
-        if StaysVisible(id, entry.offset, half) then
-            visible[#visible + 1] = entry
+        local marker = entry.marker
+        local tx = entry.targetX or marker.x
+        local ty = entry.targetY or marker.y
+        local bearing = entry.bearing
+        local distance = entry.distance
+        if type(bearing) ~= "number" or type(distance) ~= "number" then
+            local position = PositionFor(cache, marker.space, marker)
+            if position and type(tx) == "number" and type(ty) == "number" then
+                bearing, distance = Hermes.Bearing(position.x, position.y, tx, ty)
+            end
+        end
+        entries[#entries + 1] = {
+            marker = marker,
+            markerId = entry.markerId,
+            bearing = bearing,
+            distance = distance,
+            nearest = entry.nearest,
+            groupCount = entry.groupCount,
+            tx = tx,
+            ty = ty,
+        }
+    end
+    bearingEntries = entries
+    lastCandidateCount = #candidates
+    return cache, candidates
+end
+
+-- Keep icon bearings/distances on the player's current yard position every
+-- frame. Candidate filter + Cluster stay on CANDIDATE_INTERVAL; this only
+-- walks the much smaller bearingEntries list.
+local function RefreshLiveBearings()
+    if #bearingEntries == 0 then
+        return
+    end
+    local cache = {}
+    playerKnown = false
+    for index = 1, #bearingEntries do
+        local entry = bearingEntries[index]
+        local marker = entry.marker
+        local position = PositionFor(cache, marker.space, marker)
+        if position then
+            playerKnown = true
+            local tx = marker.unit and marker.x or (entry.tx or marker.x)
+            local ty = marker.unit and marker.y or (entry.ty or marker.y)
+            if type(tx) == "number" and type(ty) == "number" then
+                local bearing, distance = Hermes.Bearing(position.x, position.y, tx, ty)
+                if bearing then
+                    entry.bearing = bearing
+                    entry.distance = distance
+                    entry.tx = tx
+                    entry.ty = ty
+                end
+            end
         end
     end
+end
 
+local function Timed(key, fn)
+    if not (Hermes.PerfActive and Hermes.PerfAdd and debugprofilestop) then
+        return fn()
+    end
+    local start = debugprofilestop()
+    local a, b = fn()
+    Hermes.PerfAdd(key, debugprofilestop() - start)
+    return a, b
+end
+
+local function RunCollect()
+    collectSoon = false
+    sinceCollect = 0
+    if not (Hermes.Sources and Hermes.Sources.Collect) then
+        return
+    end
+    Timed("update:collect", function()
+        markers = Hermes.Sources.Collect()
+    end)
+    markersDirty = true
+    movedSinceBearings = true
+end
+
+local function RunBearings()
+    sinceCandidates = 0
+    markersDirty = false
+    movedSinceBearings = false
+    local facing = GetPlayerFacing()
+    facingAtBearings = facing
+    if not facing then
+        return
+    end
+    local half = math.rad((Hermes.db.fov or 140) * 0.5)
+    Timed("update:bearings", function()
+        RebuildBearings(facing, half)
+    end)
+    positionsDirty = true
+    lastVisibleKey = nil
+end
+
+local function PlayerMoved()
+    local posY, posX = UnitPosition("player")
+    if type(posX) ~= "number" or type(posY) ~= "number" then
+        return true
+    end
+    if not lastMoveX then
+        lastMoveX, lastMoveY = posX, posY
+        return true
+    end
+    local dx = posX - lastMoveX
+    local dy = posY - lastMoveY
+    if (dx * dx + dy * dy) >= (MOVE_YARDS * MOVE_YARDS) then
+        lastMoveX, lastMoveY = posX, posY
+        return true
+    end
+    return false
+end
+
+local function RunLive()
+    sinceLive = 0
+    local moved = PlayerMoved()
+    local groupMoved = RefreshGroupMarkers(markers)
+    if not moved and not groupMoved then
+        return
+    end
+    Timed("update:live", RefreshLiveBearings)
+    movedSinceBearings = true
+    positionsDirty = true
+end
+
+local function VisibleKey(visible)
+    local parts = {}
+    for index = 1, #visible do
+        local entry = visible[index]
+        parts[index] = entry.markerId or entry.marker.id
+    end
+    return table.concat(parts, "\n")
+end
+
+local function BuildVisible(facing, half, limit)
+    local visible = {}
+    for index = 1, #bearingEntries do
+        local entry = bearingEntries[index]
+        local bearing = entry.bearing
+        local distance = entry.distance or 0
+        local offset = distance <= 5 and 0 or (bearing and Hermes.Wrap(facing - bearing) or 0)
+        if bearing and StaysVisible(entry.markerId or entry.marker.id, offset, half) then
+            visible[#visible + 1] = {
+                marker = entry.marker,
+                markerId = entry.markerId,
+                offset = offset,
+                distance = distance,
+                nearest = entry.nearest,
+                groupCount = entry.groupCount,
+            }
+        end
+    end
     table.sort(visible, function(a, b)
         return a.distance < b.distance
     end)
-    local limit = db.maxIcons or 40
     if #visible > limit then
         for index = limit + 1, #visible do
             visible[index] = nil
@@ -974,7 +1212,197 @@ function Hermes.Compass.Update(elapsed)
         nextSticky[entry.markerId or entry.marker.id] = true
     end
     sticky = nextSticky
-    Present(visible, half, halfWidth, fade)
+    return visible
+end
+
+local function PulseOutline(frame)
+    if not frame.glowOn or not frame.outline then
+        return
+    end
+    local edgeFade = frame.lastEdge or 1
+    local pulse = (0.72 + 0.28 * math.sin(GetTime() * 2.6)) * edgeFade * edgeFade
+    local outline = frame.outline
+    for index = 1, #outline do
+        outline[index]:SetVertexColor(1, 0.82, 0.35, pulse)
+    end
+end
+
+local function Nudge(visible, half, halfWidth, fade)
+    local map = {}
+    for index = 1, #active do
+        local frame = active[index]
+        if frame.markerId then
+            map[frame.markerId] = frame
+        end
+    end
+    local clip = Hermes.Compass.clip
+    local selectedQuest = Hermes.SelectedQuest and Hermes.SelectedQuest()
+    glowHold = false
+    for index = 1, #visible do
+        local entry = visible[index]
+        local marker = entry.marker
+        local id = entry.markerId or marker.id
+        local frame = map[id]
+        if not frame then
+            return false
+        end
+        local x = (entry.offset / half) * halfWidth
+        if not frame.lastX or math.abs(frame.lastX - x) >= 0.5 then
+            frame.lastX = x
+            frame:ClearAllPoints()
+            frame:SetPoint("CENTER", clip, "CENTER", x, 0)
+            local edge = EdgeAlpha(x, halfWidth, fade)
+            frame.lastEdge = edge
+            frame:SetAlpha(edge)
+        end
+        local yards = math.floor((entry.nearest or entry.distance or 0) + 0.5)
+        if frame.lastYards ~= yards or frame.groupCount ~= entry.groupCount then
+            frame.lastYards = yards
+            frame.groupCount = entry.groupCount
+            if entry.groupCount and entry.groupCount > 1 then
+                frame.distText = string.format("%d locations, nearest %d yd", entry.groupCount, yards)
+            else
+                frame.distText = string.format("%d yd", math.floor((entry.distance or 0) + 0.5))
+            end
+            if hovered == frame and frame.lastTip ~= frame.distText then
+                frame.lastTip = frame.distText
+                ShowTooltip(frame)
+            end
+        end
+        if selectedQuest and marker.questId == selectedQuest and frame.glowOn then
+            glowHold = true
+            PulseOutline(frame)
+        end
+    end
+    return true
+end
+
+local function RunDraw()
+    sinceDraw = 0
+    local db = Hermes.db
+    local facing = GetPlayerFacing()
+    local half = math.rad((db.fov or 140) * 0.5)
+    local width = db.width or 640
+    local halfWidth = width * 0.5
+    local fade = LineFade(width)
+    if not facing or half <= 0 or not playerKnown then
+        ReleaseActive()
+        PlaceBearings(nil)
+        lastVisibleKey = nil
+        glowHold = false
+        positionsDirty = false
+        lastVisibleCount = 0
+        if facing then
+            lastFacing = facing
+        end
+        return
+    end
+    local faceMoved = not lastFacing or math.abs(Hermes.Wrap(facing - lastFacing)) >= FACE_EPS
+    if faceMoved then
+        PlaceBearings(facing, half, halfWidth, fade)
+        lastFacing = facing
+    end
+    local visible = BuildVisible(facing, half, db.maxIcons or 40)
+    lastVisibleCount = #visible
+    local key = VisibleKey(visible)
+    if key ~= lastVisibleKey or not Nudge(visible, half, halfWidth, fade) then
+        Present(visible, half, halfWidth, fade)
+        lastVisibleKey = key
+        glowHold = false
+        local selectedQuest = Hermes.SelectedQuest and Hermes.SelectedQuest()
+        if selectedQuest then
+            for index = 1, #visible do
+                local marker = visible[index].marker
+                if marker.questId == selectedQuest and not marker.badge then
+                    glowHold = true
+                    break
+                end
+            end
+        end
+    else
+        lastVisibleKey = key
+    end
+    positionsDirty = false
+end
+
+local function WatchSettings(db)
+    local range = db.range or 0
+    local cluster = db.cluster and true or false
+    local clusterRange = db.clusterRange or 120
+    local maxIcons = db.maxIcons or 40
+    if range ~= watchRange or cluster ~= watchCluster or clusterRange ~= watchClusterRange or maxIcons ~= watchMax then
+        watchRange, watchCluster, watchClusterRange, watchMax = range, cluster, clusterRange, maxIcons
+        markersDirty = true
+        movedSinceBearings = true
+    end
+    local fov = db.fov or 140
+    local width = db.width or 640
+    local icon = db.iconSize or 22
+    if fov ~= watchFov or width ~= watchWidth or icon ~= watchIcon then
+        watchFov, watchWidth, watchIcon = fov, width, icon
+        positionsDirty = true
+        lastVisibleKey = nil
+        lastFacing = nil
+    end
+end
+
+local function RunGlow()
+    sinceDraw = 0
+    for index = 1, #active do
+        local frame = active[index]
+        if frame.glowOn then
+            PulseOutline(frame)
+        end
+    end
+end
+
+local function DrawDue(facing)
+    local faceMoved = facing and (not lastFacing or math.abs(Hermes.Wrap(facing - lastFacing)) >= FACE_EPS)
+    if faceMoved or positionsDirty then
+        return sinceDraw >= DRAW_INTERVAL
+    end
+    return false
+end
+
+function Hermes.Compass.Update(elapsed)
+    local frame = Hermes.Compass.frame
+    local db = Hermes.db
+    if not frame or not db or not frame:IsShown() then return end
+
+    local profiling = Hermes.PerfActive and Hermes.PerfAdd and debugprofilestop
+    local frameStart = profiling and debugprofilestop() or nil
+    local dt = elapsed or 0
+    sinceCollect = sinceCollect + dt
+    sinceCandidates = sinceCandidates + dt
+    sinceLive = sinceLive + dt
+    sinceDraw = sinceDraw + dt
+
+    WatchSettings(db)
+
+    if collectSoon or sinceCollect >= COLLECT_INTERVAL then
+        Hermes.Enqueue("collect", RunCollect, true)
+    end
+    local facing = GetPlayerFacing()
+    local spun = facing and facingAtBearings and math.abs(Hermes.Wrap(facing - facingAtBearings)) >= SPIN_EPS
+    if markersDirty or (sinceCandidates >= CANDIDATE_INTERVAL and (movedSinceBearings or spun)) then
+        Hermes.Enqueue("bearings", RunBearings, true)
+    end
+    if sinceLive >= LIVE_INTERVAL then
+        Hermes.Enqueue("live", RunLive, false)
+    end
+    if DrawDue(facing) then
+        Hermes.Enqueue("draw", RunDraw, false)
+    elseif glowHold and sinceDraw >= GLOW_INTERVAL then
+        Hermes.Enqueue("glow", RunGlow, false)
+    end
+
+    Hermes.Pump(1.5)
+
+    if profiling then
+        Hermes.PerfAdd("update:frame", debugprofilestop() - frameStart)
+        Hermes.perfLastCandidates = lastCandidateCount
+        Hermes.perfLastVisible = lastVisibleCount
+    end
 end
 
 function Hermes.Compass.Init()
